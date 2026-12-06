@@ -1,0 +1,193 @@
+{
+  "info": {
+    "name": "NT Tech ATS – SOA End-to-End Collection",
+    "_postman_id": "a1b2c3d4-e5f6-4789-abcd-ef0123456789",
+    "description": "Bộ sưu tập Postman kiểm thử đầy đủ API Gateway, Auth, Job, Candidate (202 Async), Interview (.ics & chống trùng giờ), Evaluation & Offer (PDF), Notification.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    { "key": "baseUrl", "value": "http://localhost:8080/api" },
+    { "key": "hrToken", "value": "" },
+    { "key": "interviewerToken", "value": "" },
+    { "key": "interviewerId", "value": "" },
+    { "key": "candidateToken", "value": "" },
+    { "key": "jobId", "value": "" },
+    { "key": "applicationId", "value": "" },
+    { "key": "interviewId", "value": "" },
+    { "key": "respondToken", "value": "" }
+  ],
+  "item": [
+    {
+      "name": "1. Auth & Phân quyền 3 vai trò",
+      "item": [
+        {
+          "name": "Login HR",
+          "event": [{ "listen": "test", "script": { "exec": ["const j = pm.response.json(); if (j.data?.accessToken) pm.collectionVariables.set('hrToken', j.data.accessToken);"] } }],
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "url": "{{baseUrl}}/auth/login",
+            "body": { "mode": "raw", "raw": "{\n  \"email\": \"hr@ats.local\",\n  \"password\": \"Hr@123456\"\n}" }
+          }
+        },
+        {
+          "name": "Login Interviewer",
+          "event": [{ "listen": "test", "script": { "exec": ["const j = pm.response.json(); if (j.data?.accessToken) { pm.collectionVariables.set('interviewerToken', j.data.accessToken); pm.collectionVariables.set('interviewerId', j.data.user.id); }"] } }],
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "url": "{{baseUrl}}/auth/login",
+            "body": { "mode": "raw", "raw": "{\n  \"email\": \"interviewer@ats.local\",\n  \"password\": \"Interviewer@123\"\n}" }
+          }
+        },
+        {
+          "name": "Login Candidate",
+          "event": [{ "listen": "test", "script": { "exec": ["const j = pm.response.json(); if (j.data?.accessToken) pm.collectionVariables.set('candidateToken', j.data.accessToken);"] } }],
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "url": "{{baseUrl}}/auth/login",
+            "body": { "mode": "raw", "raw": "{\n  \"email\": \"candidate@ats.local\",\n  \"password\": \"Candidate@123\"\n}" }
+          }
+        }
+      ]
+    },
+    {
+      "name": "2. Job Posting Service (job_db)",
+      "item": [
+        {
+          "name": "Danh sách Job (lọc theo kỹ năng Node.js)",
+          "event": [{ "listen": "test", "script": { "exec": ["const j = pm.response.json(); if (j.data?.items?.[0]) pm.collectionVariables.set('jobId', j.data.items[0].id);"] } }],
+          "request": { "method": "GET", "url": "{{baseUrl}}/jobs?skills=Node.js&page=1&limit=10" }
+        },
+        {
+          "name": "[HR] Tạo tin tuyển dụng mới",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Authorization", "value": "Bearer {{hrToken}}" },
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "url": "{{baseUrl}}/jobs",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"title\": \"Backend Engineer (SOA/RabbitMQ)\",\n  \"department\": \"Engineering\",\n  \"location\": \"Hồ Chí Minh\",\n  \"employmentType\": \"FULL_TIME\",\n  \"description\": \"Xây dựng hệ thống phân tán theo kiến trúc SOA.\",\n  \"skills\": [\"Node.js\", \"PostgreSQL\", \"RabbitMQ\", \"Docker\"],\n  \"minExperienceYears\": 2,\n  \"salaryMin\": 25000000,\n  \"salaryMax\": 45000000,\n  \"deadline\": \"2027-06-30\",\n  \"status\": \"OPEN\"\n}"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "3. Luồng 1 – Nộp hồ sơ bất đồng bộ (202 Accepted)",
+      "item": [
+        {
+          "name": "[CANDIDATE] Upload CV PDF -> 202 Accepted",
+          "event": [{ "listen": "test", "script": { "exec": ["const j = pm.response.json(); if (j.data?.applicationId) pm.collectionVariables.set('applicationId', j.data.applicationId);"] } }],
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Authorization", "value": "Bearer {{candidateToken}}" }],
+            "url": "{{baseUrl}}/applications",
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                { "key": "jobId", "value": "{{jobId}}", "type": "text" },
+                { "key": "coverLetter", "value": "Ứng tuyển Backend SOA", "type": "text" },
+                { "key": "cv", "type": "file", "src": "" }
+              ]
+            }
+          }
+        },
+        {
+          "name": "Xem chi tiết đơn & kết quả bóc tách CV (matchingScore)",
+          "request": {
+            "method": "GET",
+            "header": [{ "key": "Authorization", "value": "Bearer {{hrToken}}" }],
+            "url": "{{baseUrl}}/applications/{{applicationId}}"
+          }
+        }
+      ]
+    },
+    {
+      "name": "4. Luồng 2 – Đặt lịch phỏng vấn & file .ics",
+      "item": [
+        {
+          "name": "[HR] Đặt lịch phỏng vấn",
+          "event": [{ "listen": "test", "script": { "exec": ["const j = pm.response.json(); if (j.data?.id) pm.collectionVariables.set('interviewId', j.data.id);"] } }],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Authorization", "value": "Bearer {{hrToken}}" },
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "url": "{{baseUrl}}/interviews",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"applicationId\": \"{{applicationId}}\",\n  \"interviewerId\": \"{{interviewerId}}\",\n  \"startAt\": \"2026-12-08T10:00:00+07:00\",\n  \"durationMinutes\": 60,\n  \"mode\": \"ONLINE\",\n  \"skipAvailabilityCheck\": true,\n  \"note\": \"Phỏng vấn kỹ thuật\"\n}"
+            }
+          }
+        },
+        {
+          "name": "Tải file lịch chuẩn iCalendar (.ics)",
+          "request": {
+            "method": "GET",
+            "header": [{ "key": "Authorization", "value": "Bearer {{candidateToken}}" }],
+            "url": "{{baseUrl}}/interviews/{{interviewId}}/ics"
+          }
+        }
+      ]
+    },
+    {
+      "name": "5. Luồng 3 – Đánh giá & Gửi Offer PDF -> HIRED",
+      "item": [
+        {
+          "name": "[INTERVIEWER] Nộp phiếu chấm điểm",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Authorization", "value": "Bearer {{interviewerToken}}" },
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "url": "{{baseUrl}}/evaluations",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"applicationId\": \"{{applicationId}}\",\n  \"interviewId\": \"{{interviewId}}\",\n  \"technicalScore\": 9,\n  \"communicationScore\": 8.5,\n  \"cultureScore\": 9,\n  \"recommendation\": \"STRONG_HIRE\",\n  \"strengths\": \"Thiết kế SOA & xử lý bất đồng bộ tốt\"\n}"
+            }
+          }
+        },
+        {
+          "name": "[HR] Phát hành Offer Letter (sinh PDF thật + lưu MinIO)",
+          "event": [{ "listen": "test", "script": { "exec": ["const j = pm.response.json(); if (j.data?.respondUrl) pm.collectionVariables.set('respondToken', j.data.respondUrl.split('/offer-response/')[1]);"] } }],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Authorization", "value": "Bearer {{hrToken}}" },
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "url": "{{baseUrl}}/offers",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"applicationId\": \"{{applicationId}}\",\n  \"salary\": 38000000,\n  \"currency\": \"VND\",\n  \"startDate\": \"2027-01-15\"\n}"
+            }
+          }
+        },
+        {
+          "name": "[Public] Ứng viên bấm Chấp nhận Offer từ link email -> HIRED",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "url": "{{baseUrl}}/offers/respond/{{respondToken}}",
+            "body": { "mode": "raw", "raw": "{\n  \"decision\": \"ACCEPT\"\n}" }
+          }
+        },
+        {
+          "name": "[HR] Xem lịch sử gửi Email thật (email_logs)",
+          "request": {
+            "method": "GET",
+            "header": [{ "key": "Authorization", "value": "Bearer {{hrToken}}" }],
+            "url": "{{baseUrl}}/notifications/logs"
+          }
+        }
+      ]
+    }
+  ]
+}

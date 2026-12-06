@@ -1,0 +1,377 @@
+openapi: 3.0.3
+info:
+  title: NT Tech ATS – SOA API Gateway
+  version: 1.0.0
+  description: |
+    Hệ thống Quản lý Tuyển dụng Tự động (ATS) theo kiến trúc SOA chuẩn **Database-per-Service**:
+    - **API Gateway** (`:8080`): định tuyến, xác thực JWT, phân quyền 3 vai trò (`CANDIDATE`, `HR`, `INTERVIEWER`).
+    - **Auth Service** (`auth_db`): quản lý tài khoản, bcrypt, Access + Refresh Token rotation.
+    - **Job Posting Service** (`job_db`): CRUD tin tuyển dụng, tìm kiếm/lọc phân trang thật ở DB, cron tự đóng tin quá hạn.
+    - **Candidate Profile & Application Service** (`candidate_db`): nhận CV PDF (kiểm tra magic bytes), lưu MinIO, trả `202 Accepted`, tính điểm khớp JD.
+    - **CV Parser Worker** (Python + PyMuPDF): xử lý bất đồng bộ qua RabbitMQ (`cv.uploaded` → `cv.parsed` / `cv.parse_failed` DLQ).
+    - **Interview Scheduling Service** (`interview_db`): lịch rảnh, chống trùng giờ ở mức DB (`EXCLUDE USING gist`), sinh file `.ics`.
+    - **Evaluation & Offer Service** (`offer_db`): chấm điểm đa tiêu chí, render PDF Offer thật (Puppeteer + Chromium), link phản hồi token 1 lần 7 ngày.
+    - **Notification Service** (`notification_db`): gửi email thật qua SMTP (Gmail / MailHog) và lưu `email_logs`.
+servers:
+  - url: http://localhost:8080
+    description: API Gateway
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+paths:
+  /api/auth/register:
+    post:
+      tags: [Auth]
+      summary: Đăng ký tài khoản Ứng viên (CANDIDATE)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password, fullName]
+              properties:
+                email: { type: string, example: candidate2@ats.local }
+                password: { type: string, example: Candidate@123 }
+                fullName: { type: string, example: Nguyễn Văn A }
+                phone: { type: string, example: "0901234567" }
+      responses:
+        "201": { description: Đăng ký thành công + trả cặp JWT }
+  /api/auth/login:
+    post:
+      tags: [Auth]
+      summary: Đăng nhập (CANDIDATE / HR / INTERVIEWER)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties:
+                email: { type: string, example: hr@ats.local }
+                password: { type: string, example: Hr@123456 }
+      responses:
+        "200": { description: Access Token + Refresh Token }
+  /api/auth/refresh:
+    post:
+      tags: [Auth]
+      summary: Cấp mới cặp token bằng Refresh Token (rotation)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [refreshToken]
+              properties:
+                refreshToken: { type: string }
+      responses:
+        "200": { description: Cặp token mới }
+  /api/auth/me:
+    get:
+      tags: [Auth]
+      security: [{ bearerAuth: [] }]
+      summary: Thông tin người dùng hiện tại
+      responses:
+        "200": { description: Hồ sơ tài khoản }
+  /api/auth/users:
+    get:
+      tags: [Auth]
+      security: [{ bearerAuth: [] }]
+      summary: "[HR] Danh sách người dùng"
+      parameters:
+        - in: query
+          name: role
+          schema: { type: string, enum: [CANDIDATE, HR, INTERVIEWER] }
+      responses:
+        "200": { description: Danh sách user }
+    post:
+      tags: [Auth]
+      security: [{ bearerAuth: [] }]
+      summary: "[HR] Tạo tài khoản HR hoặc INTERVIEWER"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password, fullName, role]
+              properties:
+                email: { type: string }
+                password: { type: string }
+                fullName: { type: string }
+                role: { type: string, enum: [HR, INTERVIEWER] }
+      responses:
+        "201": { description: Đã tạo tài khoản }
+  /api/jobs:
+    get:
+      tags: [Jobs]
+      summary: Tìm kiếm & lọc tin tuyển dụng (phân trang ở DB)
+      parameters:
+        - { in: query, name: q, schema: { type: string } }
+        - { in: query, name: skills, schema: { type: string }, description: "Phân tách bởi dấu phẩy, ví dụ Node.js,Docker" }
+        - { in: query, name: location, schema: { type: string } }
+        - { in: query, name: minSalary, schema: { type: integer } }
+        - { in: query, name: maxSalary, schema: { type: integer } }
+        - { in: query, name: status, schema: { type: string, enum: [DRAFT, OPEN, CLOSED] } }
+        - { in: query, name: page, schema: { type: integer, default: 1 } }
+        - { in: query, name: limit, schema: { type: integer, default: 10 } }
+      responses:
+        "200": { description: Kết quả phân trang }
+    post:
+      tags: [Jobs]
+      security: [{ bearerAuth: [] }]
+      summary: "[HR] Tạo tin tuyển dụng"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [title, location, description, deadline]
+              properties:
+                title: { type: string }
+                department: { type: string }
+                location: { type: string }
+                employmentType: { type: string, enum: [FULL_TIME, PART_TIME, INTERNSHIP, CONTRACT, REMOTE] }
+                description: { type: string }
+                requirements: { type: string }
+                benefits: { type: string }
+                skills: { type: array, items: { type: string } }
+                minExperienceYears: { type: integer }
+                salaryMin: { type: integer }
+                salaryMax: { type: integer }
+                deadline: { type: string, example: "2027-02-28" }
+                status: { type: string, enum: [DRAFT, OPEN] }
+      responses:
+        "201": { description: Đã tạo tin }
+  /api/jobs/{id}:
+    get:
+      tags: [Jobs]
+      summary: Chi tiết tin tuyển dụng
+      parameters: [{ in: path, name: id, required: true, schema: { type: string } }]
+      responses:
+        "200": { description: Chi tiết job }
+  /api/jobs/{id}/status:
+    patch:
+      tags: [Jobs]
+      security: [{ bearerAuth: [] }]
+      summary: "[HR] Đổi trạng thái DRAFT / OPEN / CLOSED"
+      parameters: [{ in: path, name: id, required: true, schema: { type: string } }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [status]
+              properties:
+                status: { type: string, enum: [DRAFT, OPEN, CLOSED] }
+      responses:
+        "200": { description: Đã cập nhật }
+  /api/applications:
+    post:
+      tags: [Applications]
+      security: [{ bearerAuth: [] }]
+      summary: "[CANDIDATE] Nộp hồ sơ PDF bất đồng bộ (trả ngay 202 Accepted)"
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [jobId, cv]
+              properties:
+                jobId: { type: string, format: uuid }
+                coverLetter: { type: string }
+                cv: { type: string, format: binary }
+      responses:
+        "202": { description: Đã lưu MinIO & đẩy event cv.uploaded vào RabbitMQ }
+    get:
+      tags: [Applications]
+      security: [{ bearerAuth: [] }]
+      summary: "[HR/INTERVIEWER] Danh sách đơn ứng tuyển (sắp xếp theo matchingScore)"
+      parameters:
+        - { in: query, name: jobId, schema: { type: string } }
+        - { in: query, name: status, schema: { type: string } }
+        - { in: query, name: minScore, schema: { type: number } }
+      responses:
+        "200": { description: Danh sách đơn ứng tuyển }
+  /api/applications/me:
+    get:
+      tags: [Applications]
+      security: [{ bearerAuth: [] }]
+      summary: "[CANDIDATE] Đơn ứng tuyển của tôi"
+      responses:
+        "200": { description: Danh sách đơn của ứng viên }
+  /api/applications/{id}:
+    get:
+      tags: [Applications]
+      security: [{ bearerAuth: [] }]
+      summary: Chi tiết đơn + kết quả bóc tách CV + lịch sử trạng thái
+      parameters: [{ in: path, name: id, required: true, schema: { type: string } }]
+      responses:
+        "200": { description: Chi tiết đơn }
+  /api/applications/{id}/cv:
+    get:
+      tags: [Applications]
+      security: [{ bearerAuth: [] }]
+      summary: Tải file CV PDF gốc từ MinIO
+      parameters: [{ in: path, name: id, required: true, schema: { type: string } }]
+      responses:
+        "200": { description: File PDF }
+  /api/availability:
+    get:
+      tags: [Interviews]
+      security: [{ bearerAuth: [] }]
+      summary: Xem lịch rảnh của Interviewer
+      parameters: [{ in: query, name: interviewerId, schema: { type: string } }]
+      responses:
+        "200": { description: Khung giờ rảnh & buổi đã đặt }
+    post:
+      tags: [Interviews]
+      security: [{ bearerAuth: [] }]
+      summary: "[INTERVIEWER/HR] Đăng ký khung giờ rảnh"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [startAt, endAt]
+              properties:
+                startAt: { type: string, format: date-time }
+                endAt: { type: string, format: date-time }
+                note: { type: string }
+      responses:
+        "201": { description: Đã thêm khung giờ }
+  /api/interviews:
+    post:
+      tags: [Interviews]
+      security: [{ bearerAuth: [] }]
+      summary: "[HR] Đặt lịch phỏng vấn (kiểm tra trùng giờ DB + gửi .ics)"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [applicationId, interviewerId, startAt]
+              properties:
+                applicationId: { type: string, format: uuid }
+                interviewerId: { type: string, format: uuid }
+                startAt: { type: string, format: date-time }
+                durationMinutes: { type: integer, default: 60 }
+                mode: { type: string, enum: [ONLINE, ONSITE], default: ONLINE }
+                location: { type: string }
+                meetingLink: { type: string }
+                note: { type: string }
+      responses:
+        "201": { description: Đã tạo lịch & phát interview.scheduled }
+        "409": { description: Trùng lịch phỏng vấn (EXCLUDE constraint) }
+    get:
+      tags: [Interviews]
+      security: [{ bearerAuth: [] }]
+      summary: Danh sách lịch phỏng vấn theo vai trò
+      responses:
+        "200": { description: Danh sách lịch }
+  /api/interviews/{id}/ics:
+    get:
+      tags: [Interviews]
+      security: [{ bearerAuth: [] }]
+      summary: Tải file lịch chuẩn iCalendar (.ics)
+      parameters: [{ in: path, name: id, required: true, schema: { type: string } }]
+      responses:
+        "200": { description: File .ics }
+  /api/evaluations:
+    post:
+      tags: [Evaluations & Offers]
+      security: [{ bearerAuth: [] }]
+      summary: "[INTERVIEWER/HR] Nộp phiếu chấm điểm phỏng vấn"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [applicationId, technicalScore, communicationScore, cultureScore, recommendation]
+              properties:
+                applicationId: { type: string, format: uuid }
+                interviewId: { type: string, format: uuid }
+                technicalScore: { type: number, minimum: 0, maximum: 10 }
+                communicationScore: { type: number, minimum: 0, maximum: 10 }
+                cultureScore: { type: number, minimum: 0, maximum: 10 }
+                recommendation: { type: string, enum: [STRONG_HIRE, HIRE, MAYBE, NO_HIRE] }
+                strengths: { type: string }
+                weaknesses: { type: string }
+                notes: { type: string }
+      responses:
+        "201": { description: Đã lưu bảng điểm & tính điểm trung bình }
+    get:
+      tags: [Evaluations & Offers]
+      security: [{ bearerAuth: [] }]
+      summary: Xem bảng điểm đánh giá & điểm trung bình theo đơn ứng tuyển
+      parameters: [{ in: query, name: applicationId, schema: { type: string } }]
+      responses:
+        "200": { description: Danh sách phiếu chấm + summary }
+  /api/offers:
+    post:
+      tags: [Evaluations & Offers]
+      security: [{ bearerAuth: [] }]
+      summary: "[HR] Phát hành Offer Letter (sinh PDF thật + lưu MinIO + gửi mail)"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [applicationId, salary, startDate]
+              properties:
+                applicationId: { type: string, format: uuid }
+                salary: { type: integer, example: 35000000 }
+                currency: { type: string, default: VND }
+                startDate: { type: string, example: "2027-01-15" }
+                benefits: { type: string }
+                notes: { type: string }
+      responses:
+        "201": { description: Đã sinh PDF Offer & phát offer.sent }
+    get:
+      tags: [Evaluations & Offers]
+      security: [{ bearerAuth: [] }]
+      summary: Danh sách Offer
+      responses:
+        "200": { description: Danh sách Offer }
+  /api/offers/respond/{token}:
+    get:
+      tags: [Evaluations & Offers]
+      summary: "[Public] Xem thông tin Offer từ link bảo mật trong email"
+      parameters: [{ in: path, name: token, required: true, schema: { type: string } }]
+      responses:
+        "200": { description: Chi tiết Offer }
+    post:
+      tags: [Evaluations & Offers]
+      summary: "[Public] Ứng viên Chấp nhận (HIRED) hoặc Từ chối Offer"
+      parameters: [{ in: path, name: token, required: true, schema: { type: string } }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [decision]
+              properties:
+                decision: { type: string, enum: [ACCEPT, DECLINE] }
+                reason: { type: string }
+      responses:
+        "200": { description: Đã ghi nhận phản hồi & đồng bộ trạng thái sang Candidate Service }
+  /api/notifications/logs:
+    get:
+      tags: [Notifications]
+      security: [{ bearerAuth: [] }]
+      summary: "[HR] Lịch sử gửi email (SENT / FAILED)"
+      responses:
+        "200": { description: Danh sách email_logs }
